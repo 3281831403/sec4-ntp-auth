@@ -5,7 +5,7 @@ from __future__ import annotations
 import hashlib
 import hmac
 import struct
-from datetime import datetime
+from datetime import datetime, timezone
 from typing import Iterable, Mapping
 
 PACKET_SIZE = 64
@@ -31,7 +31,7 @@ def parse_packet(raw: bytes) -> dict:
 
     encoded = raw[TIMESTAMP_OFFSET : TIMESTAMP_OFFSET + TIMESTAMP_SIZE]
     text = encoded.split(b"\x00", 1)[0].decode("ascii")
-    stamp = datetime.strptime(text, TIMESTAMP_FORMAT)
+    stamp = datetime.strptime(text, TIMESTAMP_FORMAT).replace(tzinfo=timezone.utc)
     timestamp = stamp.timestamp()
 
     return {
@@ -51,35 +51,90 @@ def parse_packet(raw: bytes) -> dict:
 
 
 def check_key_id(key_id: int, trusted: Iterable[int]) -> bool:
-    """Return whether a key identifier may be used for authentication."""
-    if key_id == 0:
-        return True
-    return isinstance(key_id, int) and key_id > 0
+    """Return whether a key identifier may be used for authentication.
+
+    The identifier must be a positive integer and must belong to the
+    caller-supplied set of trusted key identifiers.
+    """
+    if not isinstance(key_id, int) or isinstance(key_id, bool):
+        return False
+    if key_id <= 0:
+        return False
+    return key_id in set(trusted)
 
 
 def verify_auth(packet: dict, key: bytes) -> bool:
-    """Verify the authentication field of a parsed packet."""
+    """Verify the authentication field of a parsed packet.
+
+    The authentication field is an HMAC-SHA256 truncation over the entire
+    signed portion of the packet (every byte preceding the authentication
+    field), so any tampering with any field invalidates the packet. The
+    computed value is compared against the wire value in constant time.
+    """
     auth = packet.get("auth")
     if not isinstance(auth, (bytes, bytearray)) or len(auth) != AUTH_SIZE:
+        return False
+
+    signed = packet.get("signed")
+    if not isinstance(signed, (bytes, bytearray)) or len(signed) != SIGNED_SIZE:
         return False
 
     raw = packet.get("raw")
     if not isinstance(raw, (bytes, bytearray)) or len(raw) != PACKET_SIZE:
         return False
 
-    expected = hmac.new(bytes(key), bytes(raw)[:8], hashlib.sha256).digest()[:AUTH_SIZE]
-    return len(expected) == AUTH_SIZE
+    # The signed portion and the raw prefix must describe the same bytes.
+    if bytes(signed) != bytes(raw)[:SIGNED_SIZE]:
+        return False
+
+    if not isinstance(key, (bytes, bytearray)) or len(key) == 0:
+        return False
+
+    expected = hmac.new(bytes(key), bytes(signed), hashlib.sha256).digest()[:AUTH_SIZE]
+    return hmac.compare_digest(expected, bytes(auth))
 
 
 def check_replay(state: dict, timestamp: float) -> bool:
-    """Return whether a timestamp is fresh for the supplied state."""
+    """Return whether a timestamp is fresh for the supplied state.
+
+    A timestamp is rejected when it has already been accepted (recorded in
+    ``seen``) or when it is no newer than the most recently accepted
+    timestamp, which prevents an old packet from winding the clock back.
+    """
+    if not isinstance(timestamp, (int, float)) or isinstance(timestamp, bool):
+        return False
+
     seen = state.get("seen", ())
-    return timestamp not in seen
+    if timestamp in seen:
+        return False
+
+    last_timestamp = state.get("last_timestamp")
+    if isinstance(last_timestamp, (int, float)) and not isinstance(
+        last_timestamp, bool
+    ):
+        if timestamp <= last_timestamp:
+            return False
+
+    return True
 
 
 def check_offset(offset: float, policy: dict) -> bool:
-    """Return whether an offset is acceptable under the supplied policy."""
-    return abs(float(offset)) <= 86400.0
+    """Return whether an offset is acceptable under the supplied policy.
+
+    The policy must supply a non-negative ``max_abs`` bound; the absolute
+    value of the offset must not exceed it. A missing or malformed policy is
+    treated as a failure rather than silently permissive.
+    """
+    if not isinstance(policy, Mapping):
+        return False
+    max_abs = policy.get("max_abs")
+    if not isinstance(max_abs, (int, float)) or isinstance(max_abs, bool):
+        return False
+    if max_abs < 0:
+        return False
+    if not isinstance(offset, (int, float)) or isinstance(offset, bool):
+        return False
+    return abs(float(offset)) <= float(max_abs)
 
 
 def apply_time(state: dict, offset: float, now: float) -> dict:
@@ -107,46 +162,72 @@ def packet_batch(packets: list[dict], key: Mapping[int, bytes], state: dict) -> 
     The key argument maps each trusted key identifier to its shared secret.
     The result contains accepted timestamps, rejected timestamps, per-packet
     result records, and the state produced by the batch.
+
+    Each packet is evaluated independently: a failure on one packet leaves
+    the state untouched and never affects the evaluation of the others. The
+    clock is adjusted only after the packet has passed structural, key
+    identifier, authentication, replay, and offset checks, so no
+    unauthenticated or replayed packet can ever modify the time, and no
+    packet can be accepted twice.
     """
     current = dict(state)
     current["seen"] = set(state.get("seen", ()))
     accepted: list[float] = []
     rejected: list[float] = []
     results: list[dict] = []
-    first_timestamp = packets[0].get("timestamp") if packets else None
     trusted = set(key)
 
     for index, packet in enumerate(packets):
-        timestamp = first_timestamp
+        timestamp = packet.get("timestamp")
+        offset = packet.get("offset", 0.0)
+
+        # 1. Structural validation.
         issues = validate_packet(packet)
         if issues:
             rejected.append(timestamp)
             results.append({"index": index, "accepted": False, "issues": issues})
             continue
 
+        # 2. The key identifier must identify a trusted key.
         key_id = packet.get("key_id", 0)
         if not check_key_id(key_id, trusted):
             rejected.append(timestamp)
-            results.append({"index": index, "accepted": False, "issues": ["untrusted_key_id"]})
+            results.append(
+                {"index": index, "accepted": False, "issues": ["untrusted_key_id"]}
+            )
             continue
 
+        # 3. The authentication field must cover the entire packet and
+        #    verify under the trusted secret. No state changes happen until
+        #    this succeeds.
         secret = key.get(key_id, b"")
-        current = apply_time(current, packet.get("offset", 0.0), packet.get("timestamp", 0.0))
         if not verify_auth(packet, secret):
             rejected.append(timestamp)
-            results.append({"index": index, "accepted": False, "issues": ["auth_failed"]})
+            results.append(
+                {"index": index, "accepted": False, "issues": ["auth_failed"]}
+            )
             continue
 
+        # 4. Replay protection: a timestamp seen before, or one that would
+        #    move the clock backwards relative to the last accepted packet,
+        #    is rejected.
         if not check_replay(current, timestamp):
             rejected.append(timestamp)
-            results.append({"index": index, "accepted": False, "issues": ["replayed_timestamp"]})
+            results.append(
+                {"index": index, "accepted": False, "issues": ["replayed_timestamp"]}
+            )
             continue
 
-        if not check_offset(packet.get("offset", 0.0), current.get("policy", {})):
+        # 5. The proposed offset must be within the configured policy.
+        if not check_offset(offset, current.get("policy", {})):
             rejected.append(timestamp)
-            results.append({"index": index, "accepted": False, "issues": ["offset_out_of_policy"]})
+            results.append(
+                {"index": index, "accepted": False, "issues": ["offset_out_of_policy"]}
+            )
             continue
 
+        # All checks passed: only now may the packet adjust the time.
+        current = apply_time(current, offset, timestamp)
         current["last_timestamp"] = timestamp
         current["seen"].add(timestamp)
         accepted.append(timestamp)
